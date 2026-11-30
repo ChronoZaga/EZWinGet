@@ -1050,6 +1050,14 @@ namespace EZWinGet
                 Visible = true
             };
 
+            // Left click or double-click checks for upgrades. A double-click raises one MouseClick
+            // plus a MouseDoubleClick, so handling MouseClick alone covers both with a single check.
+            _tray.MouseClick += (s, e) =>
+            {
+                if (e.Button == MouseButtons.Left)
+                    CheckUpgrades();
+            };
+
             if (_settings.UpdateIntervalHours > 0)
             {
                 _timer = new System.Windows.Forms.Timer { Interval = _settings.UpdateIntervalHours * 60 * 60 * 1000 };
