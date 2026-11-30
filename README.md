@@ -95,14 +95,7 @@ No Visual Studio or SDK needed. EZWinGet builds with the C# compiler that ships 
 The BAT:
 
 - builds a 64-bit `EZWinGet.exe`, with `EZWinGet.ico` as its icon
-- stamps the version number into the EXE
 - creates a default `EZWinGet.ini` if there isn't one
-
-To change the version number, edit this line at the top of the BAT:
-
-```bat
-set "VERSION=2.0"
-```
 
 > [!IMPORTANT]
 > Exit EZWinGet before rebuilding. A running copy locks `EZWinGet.exe`, and the build fails.
