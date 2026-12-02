@@ -335,6 +335,8 @@ namespace EZWinGet
         public Color Window, Card, Footer, Border, RowLine, Text, Muted, AccentText;
         public Color AccentBack, AccentHover, AccentPressed, AccentFore;
         public Color ButtonBack, ButtonHover, ButtonPressed, ButtonBorder;
+        public Color Success, SuccessFore;
+        public Color Caution, CautionFore;
 
         public static Palette Current()
         {
@@ -361,7 +363,11 @@ namespace EZWinGet
                 ButtonBack = Rgb(0xFBFBFB),
                 ButtonHover = Rgb(0xF3F3F3),
                 ButtonPressed = Rgb(0xEAEAEA),
-                ButtonBorder = Rgb(0xCFCFCF)
+                ButtonBorder = Rgb(0xCFCFCF),
+                Success = Rgb(0x0F7B0F),
+                SuccessFore = Rgb(0xFFFFFF),
+                Caution = Rgb(0x9D5D00),
+                CautionFore = Rgb(0xFFFFFF)
             };
         }
 
@@ -385,7 +391,11 @@ namespace EZWinGet
                 ButtonBack = Rgb(0x2D2D2D),
                 ButtonHover = Rgb(0x353535),
                 ButtonPressed = Rgb(0x282828),
-                ButtonBorder = Rgb(0x454545)
+                ButtonBorder = Rgb(0x454545),
+                Success = Rgb(0x6CCB5F),
+                SuccessFore = Rgb(0x000000),
+                Caution = Rgb(0xFCE100),
+                CautionFore = Rgb(0x000000)
             };
         }
 
@@ -836,8 +846,8 @@ namespace EZWinGet
             }
             else
             {
-                heading = "Upgrade check";
-                sub = "Checked " + time;
+                heading = "Couldn't check for upgrades";
+                sub = "Tried " + time;
             }
 
             Text = "EZWinGet - Upgrades";
@@ -852,13 +862,22 @@ namespace EZWinGet
             if (p.Dark)
                 Theme.SetDarkTitleBar(this);
 
-            // Header: heading and timestamp, left-aligned with the card below.
-            int textX = Theme.S(24);
+            // Header: status icon, heading and timestamp, left-aligned with the card below.
+            // Green checkmark when up to date, up arrow when upgrades are available,
+            // amber warning when the check failed or WinGet said something unexpected.
+            StatusIcon status = upToDate ? StatusIcon.Check
+                : foundTable ? StatusIcon.Arrow
+                : StatusIcon.Warning;
+            int iconX = Theme.S(24);
+            int iconSize = Theme.S(36);
+            int textX = iconX + iconSize + Theme.S(14);
             Size headingSize = TextRenderer.MeasureText(heading, HeadingFont, Size.Empty, HeaderFlags);
             Size subSize = TextRenderer.MeasureText(sub, SubFont, Size.Empty, HeaderFlags);
             var header = new PaintPanel { Dock = DockStyle.Top, Height = Theme.S(80), BackColor = p.Window };
             header.Paint += (s, e) =>
             {
+                DrawStatusIcon(e.Graphics, new Rectangle(iconX, (header.Height - iconSize) / 2, iconSize, iconSize), status, p);
+
                 int top = (header.Height - (headingSize.Height + Theme.S(2) + subSize.Height)) / 2;
                 TextRenderer.DrawText(e.Graphics, heading, HeadingFont, new Point(textX, top), p.Text, HeaderFlags);
                 TextRenderer.DrawText(e.Graphics, sub, SubFont, new Point(textX, top + headingSize.Height + Theme.S(2)), p.Muted, HeaderFlags);
@@ -963,6 +982,76 @@ namespace EZWinGet
                 ActiveControl = closeButton;
                 Activate();
             };
+        }
+
+        private enum StatusIcon { Check, Arrow, Warning }
+
+        // Filled circle with a checkmark or an up arrow, or a filled triangle with an exclamation mark.
+        private static void DrawStatusIcon(Graphics g, Rectangle r, StatusIcon icon, Palette p)
+        {
+            SmoothingMode oldMode = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+
+            float x = r.X, y = r.Y, s = r.Width;
+            Color back = icon == StatusIcon.Check ? p.Success : icon == StatusIcon.Arrow ? p.AccentBack : p.Caution;
+            Color fore = icon == StatusIcon.Check ? p.SuccessFore : icon == StatusIcon.Arrow ? p.AccentFore : p.CautionFore;
+
+            using (var brush = new SolidBrush(back))
+            {
+                if (icon == StatusIcon.Warning)
+                {
+                    // Triangle with rounded corners: a thick round-joined outline over the fill.
+                    var corners = new[]
+                    {
+                        new PointF(x + s * 0.5f, y + s * 0.08f),
+                        new PointF(x + s * 0.95f, y + s * 0.88f),
+                        new PointF(x + s * 0.05f, y + s * 0.88f)
+                    };
+                    g.FillPolygon(brush, corners);
+                    using (var edge = new Pen(back, s * 0.1f) { LineJoin = LineJoin.Round })
+                        g.DrawPolygon(edge, corners);
+                }
+                else
+                {
+                    g.FillEllipse(brush, x, y, s, s);
+                }
+            }
+
+            using (var pen = new Pen(fore, Math.Max(2f, s * 0.09f)))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                pen.LineJoin = LineJoin.Round;
+
+                if (icon == StatusIcon.Warning)
+                {
+                    float dot = Math.Max(2f, s * 0.11f);
+                    g.DrawLine(pen, x + s * 0.5f, y + s * 0.38f, x + s * 0.5f, y + s * 0.6f);
+                    using (var dotBrush = new SolidBrush(fore))
+                        g.FillEllipse(dotBrush, x + s * 0.5f - dot / 2, y + s * 0.74f - dot / 2, dot, dot);
+                }
+                else if (icon == StatusIcon.Check)
+                {
+                    g.DrawLines(pen, new[]
+                    {
+                        new PointF(x + s * 0.28f, y + s * 0.52f),
+                        new PointF(x + s * 0.44f, y + s * 0.67f),
+                        new PointF(x + s * 0.73f, y + s * 0.36f)
+                    });
+                }
+                else
+                {
+                    g.DrawLine(pen, x + s * 0.5f, y + s * 0.74f, x + s * 0.5f, y + s * 0.29f);
+                    g.DrawLines(pen, new[]
+                    {
+                        new PointF(x + s * 0.31f, y + s * 0.47f),
+                        new PointF(x + s * 0.5f, y + s * 0.28f),
+                        new PointF(x + s * 0.69f, y + s * 0.47f)
+                    });
+                }
+            }
+
+            g.SmoothingMode = oldMode;
         }
 
         private void CopyOutput()

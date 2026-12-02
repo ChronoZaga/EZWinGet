@@ -1,7 +1,7 @@
 @echo off
 cd /d "%~dp0"
 
-set "VERSION=2.2"
+set "VERSION=2.3"
 set "CSC=%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 set "VERFILE=%TEMP%\EZWinGet_Version.cs"
 
