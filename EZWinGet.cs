@@ -53,6 +53,8 @@ namespace EZWinGet
         public bool ShowWinGetConsoleOption = true;
         public bool CheckUpdatesOnUnlock = true;
         public bool ShowBlockUnblockOption = true;
+        public bool ShowAutostartChange = false;
+        public bool EnableAutostartOnLaunch = true;
 
         public static Settings Load(string iniPath)
         {
@@ -94,6 +96,12 @@ namespace EZWinGet
                         case "showblockunblockoption":
                             settings.ShowBlockUnblockOption = ParseBool(value, settings.ShowBlockUnblockOption);
                             break;
+                        case "showautostartchange":
+                            settings.ShowAutostartChange = ParseBool(value, settings.ShowAutostartChange);
+                            break;
+                        case "enableautostartonlaunch":
+                            settings.EnableAutostartOnLaunch = ParseBool(value, settings.EnableAutostartOnLaunch);
+                            break;
                     }
                 }
             }
@@ -114,7 +122,9 @@ namespace EZWinGet
                     "ShowExitOption=" + (ShowExitOption ? "true" : "false"),
                     "ShowWinGetConsoleOption=" + (ShowWinGetConsoleOption ? "true" : "false"),
                     "CheckUpdatesOnUnlock=" + (CheckUpdatesOnUnlock ? "true" : "false"),
-                    "ShowBlockUnblockOption=" + (ShowBlockUnblockOption ? "true" : "false")
+                    "ShowBlockUnblockOption=" + (ShowBlockUnblockOption ? "true" : "false"),
+                    "ShowAutostartChange=" + (ShowAutostartChange ? "true" : "false"),
+                    "EnableAutostartOnLaunch=" + (EnableAutostartOnLaunch ? "true" : "false")
                 });
             }
             catch { }
@@ -846,7 +856,7 @@ namespace EZWinGet
             }
             else
             {
-                heading = "Couldn't check for upgrades";
+                heading = "Encountered an issue...";
                 sub = "Tried " + time;
             }
 
@@ -1065,11 +1075,160 @@ namespace EZWinGet
         }
     }
 
+    // Makes WinGet download with WinINet ("network": { "downloader": "wininet" } in its settings.json).
+    // The file allows comments, so edits are made as text insertions and the rest of the file is left as is.
+    internal static class WingetSettings
+    {
+        private const string Indent = "    ";
+
+        private static readonly Regex DownloaderValue = new Regex("\"downloader\"\\s*:\\s*\"([^\"]*)\"");
+        private static readonly Regex NetworkObject = new Regex("\"network\"\\s*:\\s*\\{");
+
+        public static void EnsureWinInetDownloader()
+        {
+            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string[] folders =
+            {
+                Path.Combine(local, @"Packages\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\LocalState"),
+                Path.Combine(local, @"Microsoft\WinGet\Settings")
+            };
+
+            foreach (string folder in folders)
+            {
+                try
+                {
+                    if (!Directory.Exists(folder))
+                        continue;
+
+                    string path = Path.Combine(folder, "settings.json");
+                    string text = File.Exists(path) ? File.ReadAllText(path) : "";
+                    string updated = SetWinInet(text);
+                    if (updated != null && updated != text)
+                        File.WriteAllText(path, updated, new UTF8Encoding(false));
+                }
+                catch { }
+            }
+        }
+
+        // Returns the new file text, or null to leave the file alone.
+        private static string SetWinInet(string text)
+        {
+            string masked = MaskComments(text);
+
+            if (masked.Trim().Length == 0)
+            {
+                return "{" + "\n" +
+                       Indent + "\"$schema\": \"https://aka.ms/winget-settings.schema.json\"," + "\n" +
+                       Indent + "\"network\": {" + "\n" +
+                       Indent + Indent + "\"downloader\": \"wininet\"" + "\n" +
+                       Indent + "}" + "\n" +
+                       "}" + "\n";
+            }
+
+            // Already has a downloader: set its value.
+            Match downloader = DownloaderValue.Match(masked);
+            if (downloader.Success)
+            {
+                Group value = downloader.Groups[1];
+                if (value.Value == "wininet")
+                    return null;
+                return text.Substring(0, value.Index) + "wininet" + text.Substring(value.Index + value.Length);
+            }
+            if (masked.IndexOf("\"downloader\"", StringComparison.Ordinal) >= 0)
+                return null;
+
+            // Has a network section: add the downloader as its first entry.
+            Match network = NetworkObject.Match(masked);
+            if (network.Success)
+            {
+                int at = network.Index + network.Length;
+                bool empty = NextSignificant(masked, at) == '}';
+                string entry = "\n" + Indent + Indent + "\"downloader\": \"wininet\"" + (empty ? "\n" + Indent : ",");
+                return text.Insert(at, entry);
+            }
+            if (masked.IndexOf("\"network\"", StringComparison.Ordinal) >= 0)
+                return null;
+
+            // No network section: add one after the last setting in the root object.
+            int close = masked.LastIndexOf('}');
+            if (close < 0 || masked.IndexOf('{') < 0)
+                return null;
+
+            int last = close - 1;
+            while (last >= 0 && char.IsWhiteSpace(masked[last]))
+                last--;
+            if (last < 0)
+                return null;
+
+            bool needComma = masked[last] != '{' && masked[last] != ',';
+            string block = (needComma ? "," : "") + "\n" +
+                           Indent + "\"network\": {" + "\n" +
+                           Indent + Indent + "\"downloader\": \"wininet\"" + "\n" +
+                           Indent + "}" + (masked[last] == '{' ? "\n" : "");
+            return text.Insert(last + 1, block);
+        }
+
+        private static char NextSignificant(string text, int from)
+        {
+            for (int i = from; i < text.Length; i++)
+            {
+                if (!char.IsWhiteSpace(text[i]))
+                    return text[i];
+            }
+            return '\0';
+        }
+
+        // Same text with // and /* */ comments replaced by spaces, so positions still line up.
+        private static string MaskComments(string text)
+        {
+            var sb = new StringBuilder(text);
+            bool inString = false;
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (inString)
+                {
+                    if (c == '\\')
+                        i++;
+                    else if (c == '"')
+                        inString = false;
+                    continue;
+                }
+
+                if (c == '"')
+                {
+                    inString = true;
+                }
+                else if (c == '/' && i + 1 < text.Length && text[i + 1] == '/')
+                {
+                    while (i < text.Length && text[i] != '\n')
+                        sb[i++] = ' ';
+                    i--;
+                }
+                else if (c == '/' && i + 1 < text.Length && text[i + 1] == '*')
+                {
+                    int end = text.IndexOf("*/", i + 2, StringComparison.Ordinal);
+                    end = end < 0 ? text.Length : end + 2;
+                    for (; i < end; i++)
+                    {
+                        if (text[i] != '\n' && text[i] != '\r')
+                            sb[i] = ' ';
+                    }
+                    i--;
+                }
+            }
+            return sb.ToString();
+        }
+    }
+
     internal sealed class TrayApp : ApplicationContext
     {
         private const string AppName = "EZWinGet";
         private const string IconResource = "EZWinGet.EZ.ico";
         private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        private const string ApprovedKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+        private const string RunAtStartupText = "Run at Startup";
+        private const string RemoveFromStartupText = "Remove from Startup";
         private const int CheckTimeoutMs = 5 * 60 * 1000;
         private const int ErrorCancelled = 1223;
         internal const string NoUpdatesText = "No updates found.";
@@ -1081,6 +1240,20 @@ namespace EZWinGet
 
         private const string ConsoleScript = TitleScript +
             "Set-Location C:\\; function prompt { $PWD.Drive.Name + ':\\> ' }; winget";
+
+        // Sets the console window's title-bar icon to EZWinGet's. {0} is the quoted EXE path.
+        // Has no effect when Windows Terminal hosts the console. The icon is kept in a global
+        // variable so its handle stays valid while the window is open.
+        private const string ConsoleIconScript =
+            "try {{ Add-Type -AssemblyName System.Drawing; " +
+            "Add-Type -Namespace EZWinGet -Name Win -MemberDefinition '" +
+            "[DllImport(\"kernel32.dll\")] public static extern IntPtr GetConsoleWindow(); " +
+            "[DllImport(\"user32.dll\")] public static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);'; " +
+            "$global:EZWinGetIcon = [System.Drawing.Icon]::ExtractAssociatedIcon({0}); " +
+            "$ezHwnd = [EZWinGet.Win]::GetConsoleWindow(); " +
+            "[void][EZWinGet.Win]::SendMessage($ezHwnd, 0x80, [IntPtr]0, $global:EZWinGetIcon.Handle); " +
+            "[void][EZWinGet.Win]::SendMessage($ezHwnd, 0x80, [IntPtr]1, $global:EZWinGetIcon.Handle); " +
+            "Remove-Variable ezHwnd }} catch {{ }}; ";
 
         private const string ListScript =
             "$host.UI.RawUI.WindowTitle = 'EZWinGet - Block / UnBlock Upgrade'; Clear-Host; " +
@@ -1098,10 +1271,16 @@ namespace EZWinGet
         private static byte[] _iconData;
         private static byte[] _negativeIconData;
 
+        private const int BlinkMs = 250;
+
         private Icon _trayIcon;
         private Icon _formIcon;
+        private Icon _blankIcon;
+        private bool _taskbarLight;
+        private bool _appDark;
         private readonly NotifyIcon _tray;
         private readonly System.Windows.Forms.Timer _timer;
+        private readonly System.Windows.Forms.Timer _blinkTimer;
 
         private Form _upgradePopup;
         private Form _pinDialog;
@@ -1115,20 +1294,31 @@ namespace EZWinGet
             _ui = new Control();
             IntPtr forceHandle = _ui.Handle;
 
-            _trayIcon = LoadIcon(SystemInformation.SmallIconSize, Theme.IsTaskbarLight());
-            _formIcon = LoadIcon(Size.Empty, !Theme.IsSystemDarkMode());
+            _taskbarLight = Theme.IsTaskbarLight();
+            _appDark = Theme.IsSystemDarkMode();
+            _trayIcon = LoadIcon(SystemInformation.SmallIconSize, _taskbarLight);
+            _formIcon = LoadIcon(Size.Empty, !_appDark);
 
             var menu = new ContextMenuStrip();
             menu.Items.Add("Check for Upgrades Now", null, (s, e) => CheckUpgrades());
             menu.Items.Add("Install Upgrades", null, (s, e) => InstallUpgrades());
             if (_settings.ShowBlockUnblockOption)
                 menu.Items.Add("Block/UnBlock Upgrade", null, (s, e) => ShowPinDialog());
+            ToolStripItem startupItem = null;
+            if (_settings.ShowAutostartChange)
+                startupItem = menu.Items.Add(RunAtStartupText, null, (s, e) => ToggleAutoStart());
             if (_settings.ShowWinGetConsoleOption)
                 menu.Items.Add("Open WinGet Console", null, (s, e) => OpenWinGetConsole());
             if (_settings.ShowExitOption)
                 menu.Items.Add("Exit", null, (s, e) => ExitThread());
             Theme.Apply(menu);
-            menu.Opening += (s, e) => Theme.Apply(menu);
+            menu.ItemClicked += (s, e) => BlinkTray();
+            menu.Opening += (s, e) =>
+            {
+                if (startupItem != null)
+                    startupItem.Text = IsAutoStartEnabled() ? RemoveFromStartupText : RunAtStartupText;
+                Theme.Apply(menu);
+            };
 
             string version = Application.ProductVersion;
             _tray = new NotifyIcon
@@ -1139,12 +1329,23 @@ namespace EZWinGet
                 Visible = true
             };
 
+            // Briefly hides the tray icon, then restores it: one blink on left click.
+            _blinkTimer = new System.Windows.Forms.Timer { Interval = BlinkMs };
+            _blinkTimer.Tick += (s, e) =>
+            {
+                _blinkTimer.Stop();
+                _tray.Icon = _trayIcon;
+            };
+
             // Left click or double-click checks for upgrades. A double-click raises one MouseClick
             // plus a MouseDoubleClick, so handling MouseClick alone covers both with a single check.
             _tray.MouseClick += (s, e) =>
             {
                 if (e.Button == MouseButtons.Left)
+                {
+                    BlinkTray();
                     CheckUpgrades();
+                }
             };
 
             if (_settings.UpdateIntervalHours > 0)
@@ -1158,7 +1359,10 @@ namespace EZWinGet
                 SystemEvents.SessionSwitch += OnSessionSwitch;
             SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
 
-            RegisterAutoStart();
+            if (_settings.EnableAutostartOnLaunch && !IsAutoStartEnabled())
+                SetAutoStart(true);
+
+            WingetSettings.EnsureWinInetDownloader();
 
             _ui.BeginInvoke(new Action(CheckUpgrades));
         }
@@ -1169,11 +1373,14 @@ namespace EZWinGet
             SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
             if (_timer != null)
                 _timer.Dispose();
+            _blinkTimer.Dispose();
             CloseForm(_upgradePopup);
             CloseForm(_pinDialog);
             KillListConsole();
             _tray.Visible = false;
             _tray.Dispose();
+            if (_blankIcon != null)
+                _blankIcon.Dispose();
             _ui.Dispose();
             base.ExitThreadCore();
         }
@@ -1195,20 +1402,103 @@ namespace EZWinGet
         }
 
         // Swaps between the normal and negative icon when Windows switches light/dark mode.
+        // Windows raises this event for many unrelated settings, so icons are reloaded only
+        // when the light/dark mode actually changed.
         private void RefreshIcons()
         {
-            Icon oldTray = _trayIcon;
-            _trayIcon = LoadIcon(SystemInformation.SmallIconSize, Theme.IsTaskbarLight());
-            _formIcon = LoadIcon(Size.Empty, !Theme.IsSystemDarkMode());
-            _tray.Icon = _trayIcon;
+            bool taskbarLight = Theme.IsTaskbarLight();
+            bool appDark = Theme.IsSystemDarkMode();
 
-            if (_upgradePopup != null && !_upgradePopup.IsDisposed)
-                _upgradePopup.Icon = _formIcon;
-            if (_pinDialog != null && !_pinDialog.IsDisposed)
-                _pinDialog.Icon = _formIcon;
+            if (taskbarLight != _taskbarLight)
+            {
+                _taskbarLight = taskbarLight;
+                Icon oldTray = _trayIcon;
+                _trayIcon = LoadIcon(SystemInformation.SmallIconSize, taskbarLight);
+                if (!_blinkTimer.Enabled)
+                    _tray.Icon = _trayIcon;
 
-            if (oldTray != null && !ReferenceEquals(oldTray, SystemIcons.Application))
-                oldTray.Dispose();
+                if (oldTray != null && !ReferenceEquals(oldTray, SystemIcons.Application))
+                    oldTray.Dispose();
+            }
+
+            if (appDark != _appDark)
+            {
+                _appDark = appDark;
+                _formIcon = LoadIcon(Size.Empty, !appDark);
+
+                if (_upgradePopup != null && !_upgradePopup.IsDisposed)
+                    _upgradePopup.Icon = _formIcon;
+                if (_pinDialog != null && !_pinDialog.IsDisposed)
+                    _pinDialog.Icon = _formIcon;
+            }
+        }
+
+        private void BlinkTray()
+        {
+            if (_blankIcon == null)
+                _blankIcon = CreateBlankIcon(SystemInformation.SmallIconSize);
+            if (_blankIcon == null)
+                return;
+
+            _blinkTimer.Stop();
+            _tray.Icon = _blankIcon;
+            _blinkTimer.Start();
+        }
+
+        // A fully transparent icon, built in memory as a one-image 32-bit .ico.
+        private static Icon CreateBlankIcon(Size size)
+        {
+            try
+            {
+                int w = size.Width, h = size.Height;
+                int maskStride = (w + 31) / 32 * 4;
+                int imageSize = 40 + w * h * 4 + maskStride * h;
+
+                using (var stream = new MemoryStream())
+                using (var writer = new BinaryWriter(stream))
+                {
+                    // ICONDIR and one ICONDIRENTRY.
+                    writer.Write((ushort)0);
+                    writer.Write((ushort)1);
+                    writer.Write((ushort)1);
+                    writer.Write((byte)(w >= 256 ? 0 : w));
+                    writer.Write((byte)(h >= 256 ? 0 : h));
+                    writer.Write((byte)0);
+                    writer.Write((byte)0);
+                    writer.Write((ushort)1);
+                    writer.Write((ushort)32);
+                    writer.Write(imageSize);
+                    writer.Write(6 + 16);
+
+                    // BITMAPINFOHEADER (height doubled for the AND mask).
+                    writer.Write(40);
+                    writer.Write(w);
+                    writer.Write(h * 2);
+                    writer.Write((ushort)1);
+                    writer.Write((ushort)32);
+                    writer.Write(0);
+                    writer.Write(0);
+                    writer.Write(0);
+                    writer.Write(0);
+                    writer.Write(0);
+                    writer.Write(0);
+
+                    // All pixels transparent, AND mask all set.
+                    writer.Write(new byte[w * h * 4]);
+                    var mask = new byte[maskStride * h];
+                    for (int i = 0; i < mask.Length; i++)
+                        mask[i] = 0xFF;
+                    writer.Write(mask);
+
+                    writer.Flush();
+                    stream.Position = 0;
+                    return new Icon(stream, size);
+                }
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         private async void CheckUpgrades()
@@ -1316,12 +1606,17 @@ namespace EZWinGet
 
         private void InstallUpgrades()
         {
-            StartAndForget(InstallScript, false);
+            StartAndForget(WithConsoleIcon(InstallScript), false);
         }
 
         private void OpenWinGetConsole()
         {
-            StartAndForget(ConsoleScript, true);
+            StartAndForget(WithConsoleIcon(ConsoleScript), true);
+        }
+
+        private static string WithConsoleIcon(string script)
+        {
+            return string.Format(ConsoleIconScript, PsQuote(Application.ExecutablePath)) + script;
         }
 
         private void StartAndForget(string script, bool noExit)
@@ -1648,18 +1943,59 @@ namespace EZWinGet
             }
         }
 
-        private static void RegisterAutoStart()
+        // Startup is on when the HKCU Run value exists and Task Manager hasn't disabled it.
+        // Task Manager marks a disabled entry in StartupApproved\Run with an odd first byte (02 = on, 03 = off).
+        private static bool IsAutoStartEnabled()
         {
             try
             {
-                string value = "\"" + Application.ExecutablePath + "\"";
-                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RunKeyPath, true))
+                using (RegistryKey run = Registry.CurrentUser.OpenSubKey(RunKeyPath))
                 {
-                    if (key != null && !string.Equals(key.GetValue(AppName) as string, value, StringComparison.OrdinalIgnoreCase))
-                        key.SetValue(AppName, value);
+                    if (run == null || run.GetValue(AppName) == null)
+                        return false;
+                }
+                using (RegistryKey approved = Registry.CurrentUser.OpenSubKey(ApprovedKeyPath))
+                {
+                    byte[] state = approved == null ? null : approved.GetValue(AppName) as byte[];
+                    return state == null || state.Length == 0 || (state[0] & 1) == 0;
                 }
             }
-            catch { }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void ToggleAutoStart()
+        {
+            if (!SetAutoStart(!IsAutoStartEnabled()))
+                ShowError("Couldn't change startup setting.");
+        }
+
+        private static bool SetAutoStart(bool enable)
+        {
+            try
+            {
+                using (RegistryKey run = Registry.CurrentUser.CreateSubKey(RunKeyPath))
+                {
+                    if (enable)
+                        run.SetValue(AppName, "\"" + Application.ExecutablePath + "\"");
+                    else
+                        run.DeleteValue(AppName, false);
+                }
+
+                // Clear any Task Manager on/off mark so the Run value alone decides.
+                using (RegistryKey approved = Registry.CurrentUser.OpenSubKey(ApprovedKeyPath, true))
+                {
+                    if (approved != null)
+                        approved.DeleteValue(AppName, false);
+                }
+                return true;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
         }
 
         private static void CloseForm(Form form)

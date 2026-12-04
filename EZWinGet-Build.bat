@@ -1,7 +1,7 @@
 @echo off
 cd /d "%~dp0"
 
-set "VERSION=2.3"
+set "VERSION=2.4"
 set "CSC=%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 set "VERFILE=%TEMP%\EZWinGet_Version.cs"
 
@@ -46,6 +46,8 @@ if exist "EZWinGet.ini" (
     >> "EZWinGet.ini" echo ShowWinGetConsoleOption=true
     >> "EZWinGet.ini" echo CheckUpdatesOnUnlock=true
     >> "EZWinGet.ini" echo ShowBlockUnblockOption=true
+    >> "EZWinGet.ini" echo ShowAutostartChange=false
+    >> "EZWinGet.ini" echo EnableAutostartOnLaunch=true
 )
 echo.
 
