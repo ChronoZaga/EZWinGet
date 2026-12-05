@@ -4,7 +4,7 @@ A simple Windows tray app that keeps your software up to date with **WinGet**.
 
 It checks for upgrades, shows you what's available, and installs everything with one click.
 
-**So simple a user can use it.**
+**So simple a User can use it.**
 
 ---
 
@@ -12,9 +12,9 @@ It checks for upgrades, shows you what's available, and installs everything with
 
 - Check for upgrades and install them all with one click
 - Automatic checks at launch, when you unlock your PC, or on a timer
-- Block specific apps from being upgraded
+- Block specific apps from being upgraded, picked from a list of your installed apps
 - Starts with Windows
-- Sets WinGet to use the WinINet downloader, which is often faster
+- Sets WinGet to use the WinINet downloader, which is faster and more secure
 - Follows your Windows dark or light mode
 - Settings in a simple `EZWinGet.ini` file
 
@@ -37,12 +37,24 @@ Left-click the **EZ!** tray icon to check for upgrades. Right-click it for the m
 |---|---|
 | **Check for Upgrades Now** | Shows available upgrades |
 | **Install Upgrades** | Installs all available upgrades |
-| **Block/UnBlock Upgrade** | Stops or allows upgrades for a specific app |
+| **Block/UnBlock Upgrade** | Opens a list of installed apps to block or allow upgrades ([see below](#blocking-upgrades)) |
 | **Run at Startup** / **Remove from Startup** | Turns starting with Windows on or off *(hidden by default)* |
 | **Open WinGet Console** | Opens a PowerShell window for WinGet commands |
 | **Exit** | Closes EZWinGet |
 
-Installing, blocking and the console ask for admin approval.
+Installing, applying blocks and the console ask for admin approval.
+
+## Blocking upgrades
+
+**Block/UnBlock Upgrade** lists your installed apps.
+
+- A blue checkmark means the app gets upgrades. A red X means its upgrades are blocked.
+- Click an app to switch between the two. A blue bar marks changes not yet applied.
+- Click **Apply** to save all changes at once, with one admin prompt.
+- Type in the search box (or press **Ctrl+F**) to find an app.
+- Apps that WinGet can't upgrade are listed at the bottom, dimmed. They can't be blocked.
+
+Blocks are WinGet pins. To see them from the command line, run `winget pin list`.
 
 ## Settings
 
@@ -71,7 +83,7 @@ EnableAutostartOnLaunch=true
 
 ## Building from source
 
-No Visual Studio needed. Put `EZWinGet.cs`, `EZWinGet.ico` and `EZWinGet-Build.bat` in one folder and double-click the BAT. Exit EZWinGet first.
+No Visual Studio needed. Put `EZWinGet.cs`, `EZWinGet.ico` and `EZWinGet-Build.bat` in one folder and double-click the BAT.
 
 ## Installing WinGet
 
