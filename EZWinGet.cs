@@ -347,6 +347,7 @@ namespace EZWinGet
         public Color ButtonBack, ButtonHover, ButtonPressed, ButtonBorder;
         public Color Success, SuccessFore;
         public Color Caution, CautionFore;
+        public Color Danger, DangerFore;
 
         public static Palette Current()
         {
@@ -377,7 +378,9 @@ namespace EZWinGet
                 Success = Rgb(0x0F7B0F),
                 SuccessFore = Rgb(0xFFFFFF),
                 Caution = Rgb(0x9D5D00),
-                CautionFore = Rgb(0xFFFFFF)
+                CautionFore = Rgb(0xFFFFFF),
+                Danger = Rgb(0xC42B1C),
+                DangerFore = Rgb(0xFFFFFF)
             };
         }
 
@@ -405,7 +408,9 @@ namespace EZWinGet
                 Success = Rgb(0x6CCB5F),
                 SuccessFore = Rgb(0x000000),
                 Caution = Rgb(0xFCE100),
-                CautionFore = Rgb(0x000000)
+                CautionFore = Rgb(0x000000),
+                Danger = Rgb(0xD83B2D),
+                DangerFore = Rgb(0xFFFFFF)
             };
         }
 
@@ -446,6 +451,7 @@ namespace EZWinGet
 
         protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
         protected override void OnMouseLeave(EventArgs e) { _hover = false; _down = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnEnabledChanged(EventArgs e) { _hover = false; _down = false; Invalidate(); base.OnEnabledChanged(e); }
         protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
         protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
 
@@ -472,17 +478,18 @@ namespace EZWinGet
             g.Clear(Parent != null ? Parent.BackColor : BackColor);
             g.SmoothingMode = SmoothingMode.AntiAlias;
 
-            Color back = _accent
-                ? (_down ? _p.AccentPressed : _hover ? _p.AccentHover : _p.AccentBack)
+            bool accent = _accent && Enabled;
+            Color back = !Enabled ? _p.ButtonBack
+                : accent ? (_down ? _p.AccentPressed : _hover ? _p.AccentHover : _p.AccentBack)
                 : (_down ? _p.ButtonPressed : _hover ? _p.ButtonHover : _p.ButtonBack);
-            Color fore = _accent ? _p.AccentFore : _p.Text;
+            Color fore = !Enabled ? _p.Muted : accent ? _p.AccentFore : _p.Text;
 
             var rect = new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f);
             using (GraphicsPath path = Theme.RoundedRect(rect, Theme.S(5)))
             using (var brush = new SolidBrush(back))
             {
                 g.FillPath(brush, path);
-                if (!_accent)
+                if (!accent)
                 {
                     using (var pen = new Pen(_p.ButtonBorder))
                         g.DrawPath(pen, path);
@@ -566,6 +573,32 @@ namespace EZWinGet
                     blocks.Add(new OutputBlock { Note = line });
             }
             return blocks;
+        }
+
+        // First table in the text, or null. Columns past maxColumns are merged into the last one,
+        // so a heading with a space in it (like "Pin type") can't split a column.
+        public static WingetTable FirstTable(string text, int maxColumns)
+        {
+            string[] lines = text.Split(new[] { "\r\n" }, StringSplitOptions.None);
+            for (int i = 0; i + 1 < lines.Length; i++)
+            {
+                if (lines[i].Trim().Length == 0 || !IsRule(lines[i + 1]))
+                    continue;
+
+                int[] starts = ColumnStarts(lines[i]);
+                if (starts.Length > maxColumns)
+                    Array.Resize(ref starts, maxColumns);
+                if (starts.Length < 2)
+                    continue;
+
+                var table = new WingetTable { Headers = Cut(lines[i], starts) };
+                string[] cells;
+                for (int j = i + 2; j < lines.Length && TryRow(lines[j], starts, out cells); j++)
+                    table.Rows.Add(cells);
+                if (table.Rows.Count > 0)
+                    return table;
+            }
+            return null;
         }
 
         private static bool IsRule(string line)
@@ -1075,6 +1108,935 @@ namespace EZWinGet
         }
     }
 
+    internal sealed class InstalledApp
+    {
+        public string Name;
+        public string Id;
+        public string Version;
+        public string Source;
+        public bool Managed;   // From a WinGet source with a full ID, so it can be pinned.
+        public bool Blocked;   // Has a WinGet pin right now.
+        public bool Allow;     // Checkbox state: upgrades allowed.
+
+        public bool Pending { get { return Managed && Allow == Blocked; } }
+    }
+
+    internal sealed class AppLoadResult
+    {
+        public List<InstalledApp> Apps;
+        public string Error;
+    }
+
+    // Reads installed apps ("winget list") and pins ("winget pin list") from WinGet's text output.
+    internal static class AppCatalog
+    {
+        private const char Ellipsis = '\u2026';
+        private static readonly Regex ExportId = new Regex("\"PackageIdentifier\"\\s*:\\s*\"([^\"]+)\"");
+
+        public static AppLoadResult Load()
+        {
+            string text = TrayApp.CleanOutput(TrayApp.RunWingetCapture("list --accept-source-agreements"));
+            WingetTable table = OutputParser.FirstTable(text, 5);
+            if (table == null || table.Headers.Length < 3)
+                return new AppLoadResult { Error = FirstLine(text) };
+
+            int source = -1;
+            for (int c = 2; c < table.Headers.Length; c++)
+            {
+                if (string.Equals(table.Headers[c], "Source", StringComparison.OrdinalIgnoreCase))
+                    source = c;
+            }
+            if (source < 0 && table.Headers.Length >= 4)
+                source = table.Headers.Length - 1;
+
+            var apps = new List<InstalledApp>();
+            bool truncated = false;
+            foreach (string[] row in table.Rows)
+            {
+                var app = new InstalledApp
+                {
+                    Name = row[0].Length > 0 ? row[0] : row[1],
+                    Id = row[1],
+                    Version = row[2],
+                    Source = source >= 0 ? row[source] : ""
+                };
+                app.Managed = app.Source.Length > 0;
+                if (app.Managed && IsTruncated(app.Id))
+                    truncated = true;
+                apps.Add(app);
+            }
+
+            if (truncated)
+                ResolveTruncatedIds(apps);
+
+            List<string[]> pins = LoadPins();
+            ApplyPins(apps, pins);
+
+            // A pin can outlive WinGet seeing the app as installed. Show it anyway so it can be removed.
+            foreach (string[] pin in pins)
+            {
+                if (IsTruncated(pin[0]))
+                    continue;
+                bool found = false;
+                foreach (InstalledApp app in apps)
+                {
+                    if (PinMatches(app, pin))
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found)
+                {
+                    apps.Add(new InstalledApp
+                    {
+                        Name = pin[2].Length > 0 ? pin[2] : pin[0],
+                        Id = pin[0],
+                        Version = pin[3],
+                        Source = pin[1],
+                        Managed = pin[1].Length > 0,
+                        Blocked = true,
+                        Allow = false
+                    });
+                }
+            }
+
+            apps.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.CurrentCultureIgnoreCase));
+            return new AppLoadResult { Apps = apps };
+        }
+
+        // Each pin is { id, source, name, version }. Pin list columns: Name, Id, Version, Source, Pin type.
+        // Five columns, so the two-word "Pin type" heading stays out of the Source column.
+        public static List<string[]> LoadPins()
+        {
+            var pins = new List<string[]>();
+            string text = TrayApp.CleanOutput(TrayApp.RunWingetCapture("pin list --accept-source-agreements"));
+            WingetTable table = OutputParser.FirstTable(text, 5);
+            if (table == null || table.Headers.Length < 4)
+                return pins;
+            foreach (string[] row in table.Rows)
+                pins.Add(new[] { row[1], row[3], row[0], row[2] });
+            return pins;
+        }
+
+        // Sets each app's blocked state from the pins and resets its checkbox to match.
+        public static void ApplyPins(List<InstalledApp> apps, List<string[]> pins)
+        {
+            foreach (InstalledApp app in apps)
+            {
+                app.Blocked = false;
+                foreach (string[] pin in pins)
+                {
+                    if (PinMatches(app, pin))
+                    {
+                        app.Blocked = true;
+                        break;
+                    }
+                }
+                app.Allow = !app.Blocked;
+            }
+        }
+
+        private static bool PinMatches(InstalledApp app, string[] pin)
+        {
+            return app.Managed && SameId(app.Id, pin[0]) &&
+                   (pin[1].Length == 0 || string.Equals(pin[1], app.Source, StringComparison.OrdinalIgnoreCase));
+        }
+
+        // WinGet shortens long IDs with "…" in its tables. "winget export" writes them in full,
+        // so a shortened ID is replaced by the one full ID it starts. Unresolved apps can't be pinned.
+        private static void ResolveTruncatedIds(List<InstalledApp> apps)
+        {
+            var full = new List<string>();
+            string path = Path.Combine(Path.GetTempPath(), "EZWinGet_" + Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                TrayApp.RunWingetCapture("export -o \"" + path + "\" --accept-source-agreements");
+                if (File.Exists(path))
+                {
+                    foreach (Match m in ExportId.Matches(File.ReadAllText(path)))
+                        full.Add(m.Groups[1].Value);
+                }
+            }
+            catch { }
+            finally
+            {
+                try { File.Delete(path); } catch { }
+            }
+
+            foreach (InstalledApp app in apps)
+            {
+                if (!app.Managed || !IsTruncated(app.Id))
+                    continue;
+
+                string prefix = app.Id.TrimEnd(Ellipsis);
+                string match = null;
+                int count = 0;
+                foreach (string id in full)
+                {
+                    if (id.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        match = id;
+                        count++;
+                    }
+                }
+
+                if (count == 1)
+                    app.Id = match;
+                else
+                    app.Managed = false;
+            }
+        }
+
+        private static bool SameId(string id, string pinId)
+        {
+            if (string.Equals(id, pinId, StringComparison.OrdinalIgnoreCase))
+                return true;
+            return IsTruncated(pinId) && id.StartsWith(pinId.TrimEnd(Ellipsis), StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsTruncated(string id)
+        {
+            return id.Length > 0 && id[id.Length - 1] == Ellipsis;
+        }
+
+        private static string FirstLine(string text)
+        {
+            foreach (string line in text.Split(new[] { "\r\n" }, StringSplitOptions.None))
+            {
+                if (line.Trim().Length > 0)
+                    return line.Trim();
+            }
+            return "Couldn't load apps.";
+        }
+    }
+
+    // Scrolling list of installed apps with a checkbox per app. Checked = upgrades allowed.
+    internal sealed class AppListView : Panel
+    {
+        private const TextFormatFlags CellFlags = TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine |
+                                                  TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding |
+                                                  TextFormatFlags.EndEllipsis;
+        private const string OtherGroup = "Not from WinGet - can't be blocked";
+
+        private readonly Palette _p;
+        private readonly List<object> _rows = new List<object>();   // InstalledApp, or a string group heading
+        private List<InstalledApp> _apps = new List<InstalledApp>();
+        private string _filter = "";
+        private string _message;
+        private int _hover = -1;
+        private int _focus = -1;
+        private readonly int _padX;
+
+        public readonly int RowH;
+        public bool ReadOnly;
+        public event EventHandler Changed;
+
+        public AppListView(Palette p)
+        {
+            _p = p;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.UserPaint | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            // Every click toggles, so a quick second click on the same row isn't swallowed as a double-click.
+            SetStyle(ControlStyles.StandardDoubleClick, false);
+            TabStop = true;
+            BackColor = p.Card;
+            AutoScroll = true;
+            _padX = Theme.S(14);
+            RowH = TextRenderer.MeasureText("Ag", UpgradeWindow.UiFont, Size.Empty, CellFlags).Height + Theme.S(18);
+        }
+
+        public void SetMessage(string text)
+        {
+            _message = text;
+            _rows.Clear();
+            AutoScrollMinSize = Size.Empty;
+            Invalidate();
+        }
+
+        public void SetApps(List<InstalledApp> apps)
+        {
+            _apps = apps;
+            _message = null;
+            Rebuild();
+        }
+
+        public void SetFilter(string filter)
+        {
+            _filter = filter.Trim();
+            if (_message == null)
+                Rebuild();
+        }
+
+        private void Rebuild()
+        {
+            _rows.Clear();
+            var other = new List<InstalledApp>();
+            foreach (InstalledApp app in _apps)
+            {
+                if (_filter.Length > 0 &&
+                    app.Name.IndexOf(_filter, StringComparison.OrdinalIgnoreCase) < 0 &&
+                    app.Id.IndexOf(_filter, StringComparison.OrdinalIgnoreCase) < 0)
+                    continue;
+
+                if (app.Managed)
+                    _rows.Add(app);
+                else
+                    other.Add(app);
+            }
+            if (other.Count > 0)
+            {
+                _rows.Add(OtherGroup);
+                foreach (InstalledApp app in other)
+                    _rows.Add(app);
+            }
+
+            _hover = -1;
+            _focus = -1;
+            AutoScrollPosition = Point.Empty;
+            AutoScrollMinSize = new Size(0, _rows.Count * RowH);
+            Invalidate();
+        }
+
+        // Left edges of the checkbox, name, ID, version and source columns, then the right edge.
+        private int[] Columns()
+        {
+            int check = Theme.S(46);
+            int version = Theme.S(140);
+            int source = Theme.S(90);
+            int rest = Math.Max(Theme.S(200), ClientSize.Width - check - version - source);
+            int name = rest * 11 / 20;
+            return new[] { 0, check, check + name, check + rest, check + rest + version, check + rest + version + source };
+        }
+
+        public void DrawColumnHeaders(Graphics g, int height)
+        {
+            int[] x = Columns();
+            string[] titles = { "Name", "ID", "Version", "Source" };
+            for (int c = 0; c < titles.Length; c++)
+                DrawCell(g, titles[c], UpgradeWindow.SemiFont, _p.Muted, x[c + 1], x[c + 2], 0, height);
+        }
+
+        private void DrawCell(Graphics g, string text, Font font, Color color, int left, int right, int y, int height)
+        {
+            var r = new Rectangle(left, y, Math.Max(0, right - left - Theme.S(12)), height);
+            TextRenderer.DrawText(g, text, font, r, color, CellFlags);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            string message = _message ?? (_rows.Count == 0 ? "No matching apps." : null);
+            if (message != null)
+            {
+                TextRenderer.DrawText(g, message, UpgradeWindow.UiFont, ClientRectangle, _p.Muted,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+                return;
+            }
+
+            int[] x = Columns();
+            int oy = AutoScrollPosition.Y;
+            int first = Math.Max(0, -oy / RowH);
+            int last = Math.Min(_rows.Count - 1, (-oy + ClientSize.Height) / RowH);
+            int box = Theme.S(18);
+
+            using (var line = new Pen(_p.RowLine))
+            {
+                for (int i = first; i <= last; i++)
+                {
+                    int y = i * RowH + oy;
+                    string group = _rows[i] as string;
+                    if (group != null)
+                    {
+                        DrawCell(g, group, UpgradeWindow.SemiFont, _p.Muted, _padX, ClientSize.Width, y + Theme.S(6), RowH - Theme.S(6));
+                        continue;
+                    }
+
+                    var app = (InstalledApp)_rows[i];
+                    bool active = app.Managed && !ReadOnly;
+                    if (i == _hover && active)
+                    {
+                        g.SmoothingMode = SmoothingMode.AntiAlias;
+                        var hover = new RectangleF(Theme.S(4), y + Theme.S(2), ClientSize.Width - Theme.S(8), RowH - Theme.S(4));
+                        using (GraphicsPath path = Theme.RoundedRect(hover, Theme.S(4)))
+                        using (var brush = new SolidBrush(_p.ButtonHover))
+                            g.FillPath(brush, path);
+                        g.SmoothingMode = SmoothingMode.None;
+                    }
+
+                    // Accent bar marks a change that hasn't been applied yet.
+                    if (app.Pending)
+                    {
+                        using (var brush = new SolidBrush(_p.AccentBack))
+                            g.FillRectangle(brush, Theme.S(4), y + Theme.S(10), Theme.S(3), RowH - Theme.S(20));
+                    }
+
+                    if (app.Managed)
+                        DrawCheckBox(g, new Rectangle(_padX, y + (RowH - box) / 2, box, box), app.Allow);
+
+                    DrawCell(g, app.Name, UpgradeWindow.UiFont, app.Managed ? _p.Text : _p.Muted, x[1], x[2], y, RowH);
+                    DrawCell(g, app.Id, UpgradeWindow.UiFont, _p.Muted, x[2], x[3], y, RowH);
+                    DrawCell(g, app.Version, UpgradeWindow.UiFont, _p.Muted, x[3], x[4], y, RowH);
+                    DrawCell(g, app.Source, UpgradeWindow.UiFont, _p.Muted, x[4], x[5], y, RowH);
+
+                    if (i == _focus && Focused && ShowFocusCues)
+                    {
+                        g.SmoothingMode = SmoothingMode.AntiAlias;
+                        var ring = new RectangleF(Theme.S(4) + 0.5f, y + Theme.S(2) + 0.5f, ClientSize.Width - Theme.S(8) - 1f, RowH - Theme.S(4) - 1f);
+                        using (GraphicsPath path = Theme.RoundedRect(ring, Theme.S(4)))
+                        using (var pen = new Pen(_p.AccentText))
+                            g.DrawPath(pen, path);
+                        g.SmoothingMode = SmoothingMode.None;
+                    }
+
+                    if (i < _rows.Count - 1 && !(_rows[i + 1] is string))
+                        g.DrawLine(line, _padX, y + RowH - 1, ClientSize.Width - _padX, y + RowH - 1);
+                }
+            }
+        }
+
+        private void DrawCheckBox(Graphics g, Rectangle r, bool on)
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            var rect = new RectangleF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1f, r.Height - 1f);
+            using (GraphicsPath path = Theme.RoundedRect(rect, Theme.S(4)))
+            {
+                if (on)
+                {
+                    using (var brush = new SolidBrush(_p.AccentBack))
+                        g.FillPath(brush, path);
+                    using (var pen = new Pen(_p.AccentFore, Math.Max(1.5f, Theme.S(2))))
+                    {
+                        pen.StartCap = LineCap.Round;
+                        pen.EndCap = LineCap.Round;
+                        pen.LineJoin = LineJoin.Round;
+                        float s = r.Width;
+                        g.DrawLines(pen, new[]
+                        {
+                            new PointF(r.X + s * 0.25f, r.Y + s * 0.52f),
+                            new PointF(r.X + s * 0.43f, r.Y + s * 0.70f),
+                            new PointF(r.X + s * 0.76f, r.Y + s * 0.32f)
+                        });
+                    }
+                }
+                else
+                {
+                    // Blocked: red box with a white X.
+                    using (var brush = new SolidBrush(_p.Danger))
+                        g.FillPath(brush, path);
+                    using (var pen = new Pen(_p.DangerFore, Math.Max(1.5f, Theme.S(2))))
+                    {
+                        pen.StartCap = LineCap.Round;
+                        pen.EndCap = LineCap.Round;
+                        float s = r.Width;
+                        g.DrawLine(pen, r.X + s * 0.3f, r.Y + s * 0.3f, r.X + s * 0.7f, r.Y + s * 0.7f);
+                        g.DrawLine(pen, r.X + s * 0.7f, r.Y + s * 0.3f, r.X + s * 0.3f, r.Y + s * 0.7f);
+                    }
+                }
+            }
+            g.SmoothingMode = SmoothingMode.None;
+        }
+
+        private int RowAt(int y)
+        {
+            if (y < 0)
+                return -1;
+            int i = (y - AutoScrollPosition.Y) / RowH;
+            return i < _rows.Count ? i : -1;
+        }
+
+        private bool IsToggleable(int i)
+        {
+            if (i < 0 || i >= _rows.Count || ReadOnly)
+                return false;
+            var app = _rows[i] as InstalledApp;
+            return app != null && app.Managed;
+        }
+
+        private void Toggle(int i)
+        {
+            if (!IsToggleable(i))
+                return;
+            var app = (InstalledApp)_rows[i];
+            app.Allow = !app.Allow;
+            Invalidate();
+            if (Changed != null)
+                Changed(this, EventArgs.Empty);
+        }
+
+        private void SetHover(int i)
+        {
+            if (i != _hover)
+            {
+                _hover = i;
+                Invalidate();
+            }
+            Cursor = IsToggleable(i) ? Cursors.Hand : Cursors.Default;
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            SetHover(RowAt(e.Y));
+            base.OnMouseMove(e);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            SetHover(-1);
+            base.OnMouseLeave(e);
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            base.OnMouseWheel(e);
+            SetHover(RowAt(PointToClient(Cursor.Position).Y));
+            Invalidate();
+        }
+
+        protected override void OnScroll(ScrollEventArgs se)
+        {
+            base.OnScroll(se);
+            Invalidate();
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            Focus();
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnMouseClick(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left)
+            {
+                int i = RowAt(e.Y);
+                if (IsToggleable(i))
+                {
+                    _focus = i;
+                    Toggle(i);
+                }
+            }
+            base.OnMouseClick(e);
+        }
+
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+
+        protected override bool IsInputKey(Keys keyData)
+        {
+            switch (keyData)
+            {
+                case Keys.Up: case Keys.Down: case Keys.Space:
+                case Keys.Home: case Keys.End: case Keys.PageUp: case Keys.PageDown:
+                    return true;
+            }
+            return base.IsInputKey(keyData);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            int page = Math.Max(1, ClientSize.Height / RowH - 1);
+            switch (e.KeyCode)
+            {
+                case Keys.Space: Toggle(_focus); e.Handled = true; break;
+                case Keys.Up: MoveFocus(_focus < 0 ? 0 : _focus - 1, -1); e.Handled = true; break;
+                case Keys.Down: MoveFocus(_focus + 1, 1); e.Handled = true; break;
+                case Keys.PageUp: MoveFocus(Math.Max(0, _focus - page), -1); e.Handled = true; break;
+                case Keys.PageDown: MoveFocus(Math.Min(_rows.Count - 1, _focus + page), 1); e.Handled = true; break;
+                case Keys.Home: MoveFocus(0, 1); e.Handled = true; break;
+                case Keys.End: MoveFocus(_rows.Count - 1, -1); e.Handled = true; break;
+            }
+            base.OnKeyDown(e);
+        }
+
+        // Moves keyboard focus to the nearest app row from start, stepping in the given direction.
+        private void MoveFocus(int start, int step)
+        {
+            for (int i = start; i >= 0 && i < _rows.Count; i += step)
+            {
+                if (_rows[i] is InstalledApp)
+                {
+                    _focus = i;
+                    EnsureVisible(i);
+                    Invalidate();
+                    return;
+                }
+            }
+        }
+
+        private void EnsureVisible(int i)
+        {
+            int top = i * RowH;
+            int view = -AutoScrollPosition.Y;
+            if (top < view)
+                AutoScrollPosition = new Point(0, top);
+            else if (top + RowH > view + ClientSize.Height)
+                AutoScrollPosition = new Point(0, top + RowH - ClientSize.Height);
+        }
+    }
+
+    // Lists installed apps with a checkbox each; unchecking blocks upgrades with a WinGet pin.
+    // Changes are applied together, with one admin prompt.
+    internal sealed class PinWindow : Form
+    {
+        private const int EM_SETCUEBANNER = 0x1501;
+        private const int MaxScriptChars = 10000;   // Keeps the encoded PowerShell command line under Windows' limit.
+        private const TextFormatFlags HeaderFlags = TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding;
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
+
+        private readonly Palette _p;
+        private readonly AppListView _list;
+        private readonly TextBox _search;
+        private readonly RoundButton _apply;
+        private readonly PaintPanel _footer;
+        private List<InstalledApp> _apps;
+        private string _status = "";
+        private bool _statusWarn;
+        private bool _busy;
+
+        public PinWindow(Icon formIcon)
+        {
+            _p = Palette.Current();
+            Text = "EZWinGet - Block Upgrades";
+            Icon = formIcon;
+            StartPosition = FormStartPosition.CenterScreen;
+            BackColor = _p.Window;
+            ForeColor = _p.Text;
+            Font = UpgradeWindow.UiFont;
+            KeyPreview = true;
+            if (_p.Dark)
+                Theme.SetDarkTitleBar(this);
+
+            // Header: heading and one line of help.
+            const string heading = "Choose which apps can upgrade";
+            const string sub = "Click an app to block or allow its upgrades.";
+            int textX = Theme.S(24);
+            Size headingSize = TextRenderer.MeasureText(heading, UpgradeWindow.HeadingFont, Size.Empty, HeaderFlags);
+            Size subSize = TextRenderer.MeasureText(sub, UpgradeWindow.SubFont, Size.Empty, HeaderFlags);
+            var header = new PaintPanel { Dock = DockStyle.Top, Height = Theme.S(76), BackColor = _p.Window };
+            header.Paint += (s, e) =>
+            {
+                int top = (header.Height - (headingSize.Height + Theme.S(2) + subSize.Height)) / 2;
+                TextRenderer.DrawText(e.Graphics, heading, UpgradeWindow.HeadingFont, new Point(textX, top), _p.Text, HeaderFlags);
+                TextRenderer.DrawText(e.Graphics, sub, UpgradeWindow.SubFont, new Point(textX, top + headingSize.Height + Theme.S(2)), _p.Muted, HeaderFlags);
+            };
+
+            // Search box: borderless TextBox inside a rounded frame.
+            var searchRow = new Panel { Dock = DockStyle.Top, Height = Theme.S(48), BackColor = _p.Window };
+            var searchFrame = new PaintPanel
+            {
+                Location = new Point(textX, Theme.S(4)),
+                Size = new Size(Theme.S(320), Theme.S(34)),
+                BackColor = _p.Window
+            };
+            _search = new TextBox
+            {
+                BorderStyle = BorderStyle.None,
+                Font = UpgradeWindow.UiFont,
+                BackColor = _p.Card,
+                ForeColor = _p.Text
+            };
+            _search.Location = new Point(Theme.S(10), (searchFrame.Height - _search.PreferredHeight) / 2 + Theme.S(1));
+            _search.Width = searchFrame.Width - Theme.S(20);
+            searchFrame.Paint += (s, e) =>
+            {
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                var r = new RectangleF(0.5f, 0.5f, searchFrame.Width - 1f, searchFrame.Height - 1f);
+                using (GraphicsPath path = Theme.RoundedRect(r, Theme.S(5)))
+                using (var brush = new SolidBrush(_p.Card))
+                using (var pen = new Pen(_search.Focused ? _p.AccentText : _p.ButtonBorder))
+                {
+                    e.Graphics.FillPath(brush, path);
+                    e.Graphics.DrawPath(pen, path);
+                }
+            };
+            searchFrame.Click += (s, e) => _search.Focus();
+            _search.GotFocus += (s, e) => searchFrame.Invalidate();
+            _search.LostFocus += (s, e) => searchFrame.Invalidate();
+            _search.HandleCreated += (s, e) => SendMessage(_search.Handle, EM_SETCUEBANNER, (IntPtr)1, "Search apps");
+            _search.KeyDown += (s, e) =>
+            {
+                // Enter or Down moves to the list (and stops the single-line TextBox's beep on Enter).
+                if (e.KeyCode == Keys.Enter || e.KeyCode == Keys.Down)
+                {
+                    e.SuppressKeyPress = true;
+                    _list.Focus();
+                }
+            };
+            if (_p.Dark)
+                Theme.SetControlTheme(_search, "DarkMode_CFD");
+            searchFrame.Controls.Add(_search);
+            searchRow.Controls.Add(searchFrame);
+
+            // Body: rounded card with fixed column headings above the scrolling list.
+            _list = new AppListView(_p) { Dock = DockStyle.Fill };
+            Theme.SetControlTheme(_list, _p.Dark ? "DarkMode_Explorer" : "Explorer");
+            var columns = new PaintPanel { Dock = DockStyle.Top, Height = _list.RowH, BackColor = _p.Card };
+            columns.Paint += (s, e) =>
+            {
+                _list.DrawColumnHeaders(e.Graphics, columns.Height);
+                using (var pen = new Pen(_p.Border))
+                    e.Graphics.DrawLine(pen, Theme.S(14), columns.Height - 1, columns.Width - Theme.S(14), columns.Height - 1);
+            };
+            _list.ClientSizeChanged += (s, e) => columns.Invalidate();
+            _list.Changed += (s, e) => UpdateStatus();
+            _search.TextChanged += (s, e) => _list.SetFilter(_search.Text);
+
+            var card = new PaintPanel { Dock = DockStyle.Fill, BackColor = _p.Window, Padding = new Padding(Theme.S(4)) };
+            card.Paint += (s, e) =>
+            {
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                var r = new RectangleF(0.5f, 0.5f, card.Width - 1f, card.Height - 1f);
+                using (GraphicsPath path = Theme.RoundedRect(r, Theme.S(8)))
+                using (var brush = new SolidBrush(_p.Card))
+                using (var pen = new Pen(_p.Border))
+                {
+                    e.Graphics.FillPath(brush, path);
+                    e.Graphics.DrawPath(pen, path);
+                }
+            };
+            card.Controls.Add(_list);
+            card.Controls.Add(columns);
+
+            var body = new Panel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = _p.Window,
+                Padding = new Padding(Theme.S(24), Theme.S(4), Theme.S(24), Theme.S(20))
+            };
+            body.Controls.Add(card);
+
+            // Footer: status on the left, buttons on the right.
+            _footer = new PaintPanel { Dock = DockStyle.Bottom, Height = Theme.S(68), BackColor = _p.Footer };
+            _footer.Paint += (s, e) =>
+            {
+                using (var pen = new Pen(_p.Border))
+                    e.Graphics.DrawLine(pen, 0, 0, _footer.Width, 0);
+                TextRenderer.DrawText(e.Graphics, _status, UpgradeWindow.UiFont,
+                    new Rectangle(textX, 0, Math.Max(0, _apply.Left - textX - Theme.S(8)), _footer.Height),
+                    _statusWarn ? _p.Caution : _p.Muted,
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+            };
+            _apply = new RoundButton("Apply", true, _p) { Enabled = false };
+            var closeButton = new RoundButton("Close", false, _p);
+            _apply.Click += (s, e) => ApplyChanges();
+            closeButton.Click += (s, e) => Close();
+            _footer.Controls.Add(_apply);
+            _footer.Controls.Add(closeButton);
+            CancelButton = closeButton;
+            Action placeButtons = () =>
+            {
+                int y = (_footer.Height - closeButton.Height) / 2;
+                closeButton.Location = new Point(_footer.ClientSize.Width - Theme.S(24) - closeButton.Width, y);
+                _apply.Location = new Point(closeButton.Left - Theme.S(8) - _apply.Width, y);
+                _footer.Invalidate();
+            };
+            _footer.Resize += (s, e) => placeButtons();
+
+            Controls.Add(body);
+            Controls.Add(searchRow);
+            Controls.Add(header);
+            Controls.Add(_footer);
+
+            Rectangle area = Screen.FromPoint(Cursor.Position).WorkingArea;
+            ClientSize = new Size(Math.Min(Theme.S(880), area.Width - Theme.S(80)), Math.Min(Theme.S(640), area.Height - Theme.S(80)));
+            MinimumSize = new Size(Theme.S(560), Theme.S(420));
+            placeButtons();
+
+            KeyDown += (s, e) =>
+            {
+                if (e.Control && e.KeyCode == Keys.F)
+                {
+                    _search.Focus();
+                    e.Handled = true;
+                }
+            };
+            Shown += (s, e) =>
+            {
+                _list.Focus();
+                LoadApps();
+            };
+        }
+
+        private async void LoadApps()
+        {
+            SetBusy(true);
+            _list.SetMessage("Loading apps...");
+
+            AppLoadResult result;
+            try
+            {
+                result = await Task.Run(() => AppCatalog.Load());
+            }
+            catch (Exception)
+            {
+                result = null;
+            }
+            if (IsDisposed)
+                return;
+
+            SetBusy(false);
+            if (result == null || result.Apps == null)
+            {
+                _list.SetMessage(result != null && result.Error != null ? result.Error : "Couldn't load apps.");
+                return;
+            }
+
+            _apps = result.Apps;
+            _list.SetApps(_apps);
+            _list.SetFilter(_search.Text);
+            UpdateStatus();
+        }
+
+        private async void ApplyChanges()
+        {
+            if (_busy || _apps == null)
+                return;
+
+            var changes = new List<InstalledApp>();
+            foreach (InstalledApp app in _apps)
+            {
+                if (app.Pending)
+                    changes.Add(app);
+            }
+            if (changes.Count == 0)
+                return;
+
+            SetBusy(true);
+            SetStatus("Applying...", false);
+
+            int failed = 0;
+            int ran = 0;
+            bool stopped = false;
+            foreach (string script in BuildScripts(changes))
+            {
+                Process process;
+                try
+                {
+                    process = TrayApp.StartPowerShell(script, true, false, true);
+                }
+                catch (Exception)
+                {
+                    process = null;
+                }
+                if (process == null)
+                {
+                    stopped = true;
+                    break;
+                }
+
+                using (process)
+                {
+                    await Task.Run(() => process.WaitForExit());
+                    failed += Math.Max(0, process.ExitCode);
+                }
+                ran++;
+            }
+            if (IsDisposed)
+                return;
+
+            if (ran == 0)
+            {
+                SetBusy(false);
+                SetStatus("Cancelled.", false);
+                return;
+            }
+
+            // Re-read the pins so the checkboxes show what WinGet actually has.
+            SetStatus("Refreshing...", false);
+            List<string[]> pins;
+            try
+            {
+                pins = await Task.Run(() => AppCatalog.LoadPins());
+            }
+            catch (Exception)
+            {
+                pins = null;
+            }
+            if (IsDisposed)
+                return;
+
+            if (pins != null)
+                AppCatalog.ApplyPins(_apps, pins);
+            _list.Invalidate();
+            SetBusy(false);
+
+            if (failed > 0 || stopped || pins == null)
+                SetStatus("Some changes failed.", true);
+            else
+                SetStatus("Saved.", false);
+        }
+
+        private static List<string> BuildScripts(List<InstalledApp> changes)
+        {
+            var scripts = new List<string>();
+            var sb = new StringBuilder();
+            foreach (InstalledApp app in changes)
+            {
+                string command = app.Allow
+                    ? "winget pin remove --id " + TrayApp.PsQuote(app.Id) + " --exact"
+                    : "winget pin add --id " + TrayApp.PsQuote(app.Id) + " --exact --source " + TrayApp.PsQuote(app.Source) + " --blocking";
+                string line = command + " --accept-source-agreements --disable-interactivity; if ($LASTEXITCODE -ne 0) { $f++ }; ";
+
+                if (sb.Length > 0 && sb.Length + line.Length > MaxScriptChars)
+                {
+                    scripts.Add(WrapScript(sb.ToString()));
+                    sb.Length = 0;
+                }
+                sb.Append(line);
+            }
+            if (sb.Length > 0)
+                scripts.Add(WrapScript(sb.ToString()));
+            return scripts;
+        }
+
+        private static string WrapScript(string body)
+        {
+            return TrayApp.TitleScript + "$f = 0; " + body + "exit $f";
+        }
+
+        private void SetBusy(bool busy)
+        {
+            _busy = busy;
+            _list.ReadOnly = busy;
+            _list.Invalidate();
+            _apply.Enabled = !busy && PendingCount() > 0;
+        }
+
+        private int PendingCount()
+        {
+            int count = 0;
+            if (_apps != null)
+            {
+                foreach (InstalledApp app in _apps)
+                {
+                    if (app.Pending)
+                        count++;
+                }
+            }
+            return count;
+        }
+
+        private void SetStatus(string text, bool warn)
+        {
+            _status = text;
+            _statusWarn = warn;
+            _footer.Invalidate();
+        }
+
+        private void UpdateStatus()
+        {
+            if (_busy || _apps == null)
+                return;
+
+            int count = PendingCount();
+            _apply.Enabled = count > 0;
+            SetStatus(count == 0 ? "" : count == 1 ? "1 change to apply" : count + " changes to apply", false);
+        }
+    }
+
     // Makes WinGet download with WinINet ("network": { "downloader": "wininet" } in its settings.json).
     // The file allows comments, so edits are made as text insertions and the rest of the file is left as is.
     internal static class WingetSettings
@@ -1234,7 +2196,7 @@ namespace EZWinGet
         internal const string NoUpdatesText = "No updates found.";
 
         private const string CheckArgs = "upgrade --include-unknown --accept-source-agreements";
-        private const string TitleScript = "$host.UI.RawUI.WindowTitle = 'EZWinGet'; ";
+        internal const string TitleScript = "$host.UI.RawUI.WindowTitle = 'EZWinGet'; ";
         private const string InstallScript = TitleScript +
             "winget upgrade --all -h --include-unknown --accept-package-agreements --accept-source-agreements; pause";
 
@@ -1254,12 +2216,6 @@ namespace EZWinGet
             "[void][EZWinGet.Win]::SendMessage($ezHwnd, 0x80, [IntPtr]0, $global:EZWinGetIcon.Handle); " +
             "[void][EZWinGet.Win]::SendMessage($ezHwnd, 0x80, [IntPtr]1, $global:EZWinGetIcon.Handle); " +
             "Remove-Variable ezHwnd }} catch {{ }}; ";
-
-        private const string ListScript =
-            "$host.UI.RawUI.WindowTitle = 'EZWinGet - Block / UnBlock Upgrade'; Clear-Host; " +
-            "Write-Host '=== Installed Apps ===' -ForegroundColor Cyan; winget list; Write-Host ''; " +
-            "Write-Host '=== Blocked Apps ===' -ForegroundColor Cyan; winget pin list; Write-Host ''; " +
-            "Write-Host 'Use the popup window to Block or Unblock apps.' -ForegroundColor Yellow";
 
         private static readonly Regex EscapeCodes = new Regex(@"\x1B\[[0-9;?]*[A-Za-z]");
 
@@ -1284,7 +2240,6 @@ namespace EZWinGet
 
         private Form _upgradePopup;
         private Form _pinDialog;
-        private Process _listConsole;
         private bool _checking;
 
         public TrayApp()
@@ -1376,7 +2331,6 @@ namespace EZWinGet
             _blinkTimer.Dispose();
             CloseForm(_upgradePopup);
             CloseForm(_pinDialog);
-            KillListConsole();
             _tray.Visible = false;
             _tray.Dispose();
             if (_blankIcon != null)
@@ -1424,12 +2378,16 @@ namespace EZWinGet
             if (appDark != _appDark)
             {
                 _appDark = appDark;
+                Icon oldForm = _formIcon;
                 _formIcon = LoadIcon(Size.Empty, !appDark);
 
                 if (_upgradePopup != null && !_upgradePopup.IsDisposed)
                     _upgradePopup.Icon = _formIcon;
                 if (_pinDialog != null && !_pinDialog.IsDisposed)
                     _pinDialog.Icon = _formIcon;
+
+                if (oldForm != null && !ReferenceEquals(oldForm, SystemIcons.Application))
+                    oldForm.Dispose();
             }
         }
 
@@ -1521,7 +2479,7 @@ namespace EZWinGet
             }
         }
 
-        private static string RunWingetCapture(string args)
+        internal static string RunWingetCapture(string args)
         {
             var psi = new ProcessStartInfo("winget", args)
             {
@@ -1556,7 +2514,7 @@ namespace EZWinGet
             }
         }
 
-        private static string CleanOutput(string raw)
+        internal static string CleanOutput(string raw)
         {
             var kept = new List<string>();
             foreach (string piece in EscapeCodes.Replace(raw, "").Replace("\r\n", "\n").Split('\n'))
@@ -1637,78 +2595,15 @@ namespace EZWinGet
         {
             if (_pinDialog != null && !_pinDialog.IsDisposed)
             {
+                if (_pinDialog.WindowState == FormWindowState.Minimized)
+                    _pinDialog.WindowState = FormWindowState.Normal;
                 _pinDialog.Activate();
                 return;
             }
 
-            StartListConsole();
-
-            var form = new Form
-            {
-                Text = "Block / UnBlock App",
-                Icon = _formIcon,
-                ClientSize = new Size(Theme.S(500), Theme.S(170)),
-                StartPosition = FormStartPosition.CenterScreen,
-                FormBorderStyle = FormBorderStyle.FixedDialog,
-                MaximizeBox = false,
-                MinimizeBox = false
-            };
-
-            var label = new Label { Text = "Enter exact App ID:", Location = new Point(Theme.S(20), Theme.S(20)), AutoSize = true };
-            var txtId = new TextBox
-            {
-                Location = new Point(Theme.S(20), Theme.S(45)),
-                Width = Theme.S(460),
-                Font = new Font("Consolas", 10)
-            };
-            var btnBlock = new Button { Text = "Block", Location = new Point(Theme.S(20), Theme.S(85)), Size = new Size(Theme.S(120), Theme.S(35)) };
-            var btnUnblock = new Button { Text = "Unblock", Location = new Point(Theme.S(150), Theme.S(85)), Size = new Size(Theme.S(120), Theme.S(35)) };
-            var btnClose = new Button { Text = "Close", Location = new Point(Theme.S(280), Theme.S(85)), Size = new Size(Theme.S(100), Theme.S(35)) };
-            var status = new Label { Text = "", Location = new Point(Theme.S(20), Theme.S(135)), AutoSize = true };
-
-            Func<bool, Task> runPin = async block =>
-            {
-                string id = txtId.Text.Trim();
-                if (id.Length == 0)
-                {
-                    status.Text = "Enter an App ID.";
-                    return;
-                }
-
-                txtId.Enabled = btnBlock.Enabled = btnUnblock.Enabled = false;
-                status.Text = "Working...";
-                string result;
-                try
-                {
-                    result = await RunPinCommand(id, block);
-                }
-                catch (Exception)
-                {
-                    result = "Couldn't start PowerShell.";
-                }
-
-                if (form.IsDisposed)
-                    return;
-                status.Text = result;
-                txtId.Enabled = btnBlock.Enabled = btnUnblock.Enabled = true;
-            };
-
-            btnBlock.Click += async (s, e) => await runPin(true);
-            btnUnblock.Click += async (s, e) => await runPin(false);
-            btnClose.Click += (s, e) => form.Close();
-
-            form.Controls.Add(label);
-            form.Controls.Add(txtId);
-            form.Controls.Add(btnBlock);
-            form.Controls.Add(btnUnblock);
-            form.Controls.Add(btnClose);
-            form.Controls.Add(status);
-            form.CancelButton = btnClose;
-            Theme.Apply(form);
-
+            var form = new PinWindow(_formIcon);
             form.FormClosed += (s, e) =>
             {
-                KillListConsole();
                 if (_pinDialog == form)
                     _pinDialog = null;
             };
@@ -1718,67 +2613,18 @@ namespace EZWinGet
             form.Activate();
         }
 
-        private async Task<string> RunPinCommand(string id, bool block)
-        {
-            string script = TitleScript + "winget pin " + (block ? "add" : "remove") +
-                            " --id " + PsQuote(id) + (block ? " --blocking" : "") + "; exit $LASTEXITCODE";
-
-            Process process = StartPowerShell(script, true, false);
-            if (process == null)
-                return "Cancelled.";
-
-            int exitCode;
-            using (process)
-            {
-                await Task.Run(() => process.WaitForExit());
-                exitCode = process.ExitCode;
-            }
-
-            if (exitCode != 0)
-                return "Failed (code 0x" + ((uint)exitCode).ToString("X8") + ").";
-
-            RestartListConsole();
-            return (block ? "Blocked: " : "Unblocked: ") + id;
-        }
-
-        private void StartListConsole()
-        {
-            try { _listConsole = StartPowerShell(ListScript, false, true); }
-            catch (Exception) { _listConsole = null; }
-        }
-
-        private void RestartListConsole()
-        {
-            if (_pinDialog == null || _pinDialog.IsDisposed)
-                return;
-            KillListConsole();
-            StartListConsole();
-        }
-
-        private void KillListConsole()
-        {
-            if (_listConsole == null)
-                return;
-            try
-            {
-                if (!_listConsole.HasExited)
-                    _listConsole.Kill();
-            }
-            catch { }
-            _listConsole.Dispose();
-            _listConsole = null;
-        }
-
-        private static Process StartPowerShell(string script, bool elevate, bool noExit)
+        internal static Process StartPowerShell(string script, bool elevate, bool noExit, bool hidden = false)
         {
             string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
             var psi = new ProcessStartInfo("powershell.exe",
-                "-NoProfile " + (noExit ? "-NoExit " : "") + "-EncodedCommand " + encoded)
+                "-NoProfile " + (hidden ? "-WindowStyle Hidden " : "") + (noExit ? "-NoExit " : "") + "-EncodedCommand " + encoded)
             {
                 UseShellExecute = true
             };
             if (elevate)
                 psi.Verb = "runas";
+            if (hidden)
+                psi.WindowStyle = ProcessWindowStyle.Hidden;
 
             try
             {
@@ -1792,7 +2638,7 @@ namespace EZWinGet
             }
         }
 
-        private static string PsQuote(string text)
+        internal static string PsQuote(string text)
         {
             var sb = new StringBuilder("'");
             foreach (char c in text)
