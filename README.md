@@ -4,7 +4,7 @@ A simple Windows tray app that keeps your software up to date with **WinGet**.
 
 It checks for upgrades, shows you what's available, and installs everything with one click.
 
-**So simple a User can use it.**
+**So simple any User can use it.**
 
 ---
 
