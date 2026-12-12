@@ -44,6 +44,10 @@ Left-click the **EZ!** tray icon to check for upgrades. Right-click it for the m
 
 Installing, applying blocks and the console ask for admin approval.
 
+If any blocked apps have upgrades available, the install window lists them first so you know what's being skipped.
+
+Some apps, like Spotify, can't be upgraded with admin rights. When the admin install window closes, EZWinGet checks again. If anything is still listed, it opens a second window that retries those upgrades without admin rights.
+
 ## Blocking upgrades
 
 **Block/UnBlock Upgrade** lists your installed apps.
