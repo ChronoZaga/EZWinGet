@@ -2200,6 +2200,11 @@ namespace EZWinGet
         private const string InstallScript = TitleScript +
             "winget upgrade --all -h --include-unknown --accept-package-agreements --accept-source-agreements; pause";
 
+        // Second, non-admin pass for apps that refuse to upgrade from an admin context.
+        private const string UserInstallScript = TitleScript +
+            "Write-Host 'Retrying remaining upgrades without admin rights...'; Write-Host; " +
+            "winget upgrade --all -h --include-unknown --accept-package-agreements --accept-source-agreements; pause";
+
         private const string ConsoleScript = TitleScript +
             "Set-Location C:\\; function prompt { $PWD.Drive.Name + ':\\> ' }; winget";
 
@@ -2241,6 +2246,10 @@ namespace EZWinGet
         private Form _upgradePopup;
         private Form _pinDialog;
         private bool _checking;
+        private bool _installing;
+
+        // Blocked (pinned) apps that have an upgrade available, as "Name (version)", from the last check.
+        private List<string> _pinnedUpgrades = new List<string>();
 
         public TrayApp()
         {
@@ -2467,7 +2476,9 @@ namespace EZWinGet
             try
             {
                 string output = await Task.Run(() => RunWingetCapture(CheckArgs));
-                ShowUpgradePopup(CleanOutput(output));
+                string clean = CleanOutput(output);
+                ShowUpgradePopup(clean);
+                _pinnedUpgrades = await Task.Run(() => FindPinnedUpgrades(output, clean));
             }
             catch (Exception)
             {
@@ -2512,6 +2523,50 @@ namespace EZWinGet
             {
                 return "WinGet not found.";
             }
+        }
+
+        // WinGet leaves pinned apps out of "winget upgrade" and only reports how many there are.
+        // When it does, this runs the check again with --include-pinned; the apps in that list
+        // but not in the normal one are the blocked apps with an upgrade available.
+        private static List<string> FindPinnedUpgrades(string raw, string clean)
+        {
+            var result = new List<string>();
+            try
+            {
+                bool anyPinned = false;
+                foreach (string line in EscapeCodes.Replace(raw, "").Split('\r', '\n'))
+                {
+                    if (PinnedSummary.IsMatch(line.Trim()))
+                    {
+                        anyPinned = true;
+                        break;
+                    }
+                }
+                if (!anyPinned)
+                    return result;
+
+                var unpinned = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+                WingetTable normal = OutputParser.FirstTable(clean, 5);
+                if (normal != null && normal.Headers.Length >= 2)
+                {
+                    foreach (string[] row in normal.Rows)
+                        unpinned[row[1]] = true;
+                }
+
+                WingetTable all = OutputParser.FirstTable(CleanOutput(RunWingetCapture(CheckArgs + " --include-pinned")), 5);
+                if (all == null || all.Headers.Length < 2)
+                    return result;
+                foreach (string[] row in all.Rows)
+                {
+                    if (unpinned.ContainsKey(row[1]))
+                        continue;
+                    string name = row[0].Length > 0 ? row[0] : row[1];
+                    string available = all.Headers.Length >= 4 ? row[3] : "";
+                    result.Add(available.Length > 0 ? name + " (" + available + ")" : name);
+                }
+            }
+            catch { }
+            return result;
         }
 
         internal static string CleanOutput(string raw)
@@ -2562,14 +2617,68 @@ namespace EZWinGet
             form.Show();
         }
 
-        private void InstallUpgrades()
+        // Installs upgrades in an admin window. Some apps install per user (Spotify, for one) and
+        // refuse to upgrade from an admin context, so once that window closes, EZWinGet checks
+        // again and, if anything is still listed, runs a second pass in a normal window.
+        private async void InstallUpgrades()
         {
-            StartAndForget(WithConsoleIcon(InstallScript), false);
+            if (_installing)
+                return;
+
+            Process process;
+            try
+            {
+                process = StartPowerShell(WithConsoleIcon(PinnedNotice(_pinnedUpgrades) + InstallScript), true, false);
+            }
+            catch (Exception)
+            {
+                ShowError("Couldn't start PowerShell.");
+                return;
+            }
+            if (process == null)
+                return;
+
+            _installing = true;
+            try
+            {
+                using (process)
+                    await Task.Run(() => process.WaitForExit());
+
+                string output = await Task.Run(() => RunWingetCapture(CheckArgs));
+                bool foundTable;
+                List<OutputBlock> blocks = OutputParser.Parse(CleanOutput(output), out foundTable);
+                bool remaining = foundTable && blocks.Exists(b => b.Table != null && b.Table.Rows.Count > 0);
+                if (remaining)
+                {
+                    Process userPass = StartPowerShell(WithConsoleIcon(UserInstallScript), false, false);
+                    if (userPass != null)
+                        userPass.Dispose();
+                }
+            }
+            catch (Exception)
+            {
+                ShowError("Couldn't finish installing upgrades.");
+            }
+            finally
+            {
+                _installing = false;
+            }
         }
 
         private void OpenWinGetConsole()
         {
             StartAndForget(WithConsoleIcon(ConsoleScript), true);
+        }
+
+        // PowerShell that prints the blocked apps with upgrades available, before installing.
+        private static string PinnedNotice(List<string> apps)
+        {
+            if (apps == null || apps.Count == 0)
+                return "";
+            var sb = new StringBuilder("Write-Host 'Blocked, so not upgraded:'; ");
+            foreach (string app in apps)
+                sb.Append("Write-Host ").Append(PsQuote("  " + app)).Append("; ");
+            return sb.Append("Write-Host; ").ToString();
         }
 
         private static string WithConsoleIcon(string script)
